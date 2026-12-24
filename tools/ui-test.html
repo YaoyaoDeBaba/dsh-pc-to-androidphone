@@ -64,8 +64,14 @@
   <div id="runBanner" hidden><span class="pulse"></span><span id="runText">深度求索中…</span><span id="runSub"></span></div>
   <div id="earlierWrap" hidden><button id="earlierBtn">加载更早</button></div>
   <div class="card" id="messages"></div>
+  <button id="newMsgBtn" hidden type="button">有新消息 ↓</button>
+  <div id="imgPreview" hidden></div>
   <footer id="composer" hidden>
-    <textarea id="msgInput"></textarea><button id="sendBtn">发</button><button id="stopBtn">停</button>
+    <textarea id="msgInput"></textarea>
+    <input id="imgFile" type="file" accept="image/*" multiple hidden>
+    <button id="imgBtn" type="button">图</button>
+    <button id="quickBtn" type="button">短语</button>
+    <button id="sendBtn">发</button><button id="stopBtn">停</button>
   </footer>
 </div>
 
@@ -87,6 +93,18 @@
   <div class="sheet">
     <div class="dlgT">模型<span class="sp"></span><button id="modelRefresh" class="ghost">刷新</button><button id="modelClose" class="ghost">关闭</button></div>
     <div id="modelList"></div>
+  </div>
+</div>
+
+<div id="quickWrap" hidden>
+  <div class="sheet">
+    <div class="dlgT">常用短语<span class="sp"></span><button id="quickClose" class="ghost">关闭</button></div>
+    <div id="quickList"></div>
+    <div id="quickEditor" hidden>
+      <div class="qedit"><input id="quickInput" maxlength="500"><button id="quickSave">保存</button></div>
+      <div class="qedit-btns"><button id="quickCancel" class="ghost">取消</button></div>
+    </div>
+    <button id="quickAdd" class="ghost" type="button">＋ 新增短语</button>
   </div>
 </div>
 
@@ -624,7 +642,7 @@
       check('列表状态是文字不只是颜色：运行中', rowText().indexOf('运行中') >= 0, rowText())
       check('列表状态：待审批', rowText().indexOf('待审批') >= 0, rowText())
       check('列表状态：待回答', rowText().indexOf('待回答') >= 0, rowText())
-      check('列表状态：已归档', rowText().indexOf('已归档') >= 0, rowText())
+      check('列表不显示已归档会话', rowText().indexOf('归档') < 0 && rowText().indexOf('等回答') >= 0, rowText())
       check('列表显示最后活动时间（3 分钟前）', rowText().indexOf('3 分钟前') >= 0, rowText())
       check('列表页显示「已更新 HH:MM」', /已更新 \d\d:\d\d/.test(textOf('listMeta')), textOf('listMeta'))
       // 刚跑完的那条会在列表里闪一下「已完成」，不会直接跳回「空闲」
@@ -709,7 +727,7 @@
         finish()
       }, 5600)
 
-      function finish() {
+      async function finish() {
   // ---- 输入框：回车换行、Ctrl+回车才发送；聚焦时进入输入态 ----
   {
     const box = document.getElementById('msgInput')
@@ -727,6 +745,172 @@
     check('聚焦进入输入态（输入框展开、按钮上浮）', comp.classList.contains('typing'))
     box.dispatchEvent(new Event('blur'))
     check('失焦退出输入态（按钮回原位）', !comp.classList.contains('typing'))
+  }
+
+  // ---- 24. 2026-12-24 手机端优化：群尾巴 / Markdown / 快捷短语 / 不强制滚底 / 发图 ----
+  try {
+    D.S.current = 'test-session'
+    D.S.currentTitle = '测试会话'
+    D.S.msgs = []
+    D.S.cards = {}
+    D.S.qSel = {}
+    D.S.historyLoaded = true
+    D.S.replaying = false
+    D.S.lastSent = null
+    D.S.pinnedToBottom = true
+    D.S.unreadNew = 0
+    D.S.pendingImages = []
+    D.S.imgSendBusy = false
+    D.S.paired = true
+    D.S.kC2H = new Uint8Array(32)
+    D.S.noncePre = new Uint8Array(16)
+    D.S.outSeq = 1
+    const sentFrames = []
+    D.S.ws = { readyState: 1, send: (x) => { sentFrames.push(x); window.__WS_SENT.push(x) }, close() {} }
+    D.el.msgInput.value = ''
+
+    // 24a. 群消息尾巴：显示层隐藏，原文不动
+    const rawGroup = ['【群 大肥鱼插件群 · 来自 远程逗鱼】', '干净正文第一行', '干净正文第二行', '群成员：A、B', '【群公告】要守纪律', '纪律全文', '— 协作对象：all'].join('\n')
+    check('群尾巴截断：只留头部+正文', D.stripGroupEnvelopeTail(rawGroup) === '【群 大肥鱼插件群 · 来自 远程逗鱼】\n干净正文第一行\n干净正文第二行', JSON.stringify(D.stripGroupEnvelopeTail(rawGroup)))
+    check('群尾巴 brief 形式（成员：）也认', D.stripGroupEnvelopeTail('【群 X · 来自 Y】\n干净正文\n成员：A\n用法：z') === '【群 X · 来自 Y】\n干净正文')
+    check('非群信封不误伤', D.stripGroupEnvelopeTail('普通通知\n成员：A\n纪律：B') === '普通通知\n成员：A\n纪律：B')
+    D.applyEvent({ t: 'ev.message_delta', sessionId: 'test-session', messageId: 'g1', role: 'user', delta: rawGroup })
+    D.renderMessages()
+    const gBubble = document.querySelector('#messages .msg.user')
+    check('群消息气泡隐藏尾巴', !!gBubble && gBubble.textContent.includes('干净正文第一行') && !gBubble.textContent.includes('群成员：') && !gBubble.textContent.includes('【群公告】'), gBubble ? gBubble.textContent.slice(0, 120) : 'none')
+    check('群消息原文 m.text 未被改动', D.S.msgs.length === 1 && D.S.msgs[0].text === rawGroup)
+
+    // 24b. Markdown 富文本（粗斜体/删除线/行内+围栏代码/表格/链接/任务清单/引用/KaTeX/转义 HTML）
+    const BT = String.fromCharCode(96)
+    const mdSample = ['## 标题', '', '**粗体** *斜体* ~~删除~~ ' + BT + 'code' + BT + ' [链接](https://example.com)', '', '- [x] 已完成', '- 普通项', '', '| a | b |', '|---|---|', '| 1 | 2 |', '', BT.repeat(3) + 'js', 'const a = 1', BT.repeat(3), '', '> 引用', '', '$E=mc^2$', '', '<' + 'script>alert(1)<' + '/script>'].join('\n')
+    D.S.msgs = [{ id: 'md1', kind: 'msg', role: 'assistant', text: mdSample }]
+    D.renderMessages()
+    const md = document.querySelector('#messages .msg.md')
+    check('assistant 气泡进入 Markdown 渲染', !!md && md.querySelector('h2') && md.querySelector('h2').textContent === '标题')
+    check('粗体/斜体/删除线渲染', !!(md && md.querySelector('strong') && md.querySelector('em') && md.querySelector('s')))
+    check('行内代码与链接渲染', !!(md && md.querySelector('p code') && md.querySelector('a[href="https://example.com"][rel="noopener noreferrer"]')))
+    check('围栏代码块有高亮与复制按钮', !!(md && md.querySelector('.md-code-wrap pre code.hljs') && md.querySelector('.md-copy')) && /hljs-keyword/.test(md.querySelector('.md-code-wrap').innerHTML), md ? 'code=' + String(!!md.querySelector('.md-code-wrap')) : 'none')
+    check('表格被窄屏容器包住', !!(md && md.querySelector('.md-table-wrap table') && md.querySelector('th') && md.querySelector('td')))
+    check('任务清单只读 checkbox', !!(md && md.querySelector('.task-list-item input[type="checkbox"]')))
+    check('引用与分隔线', !!(md && md.querySelector('blockquote')))
+    check('KaTeX 数学公式渲染', !!(md && md.querySelector('.katex') && md.querySelector('.katex-html')))
+    check('原始 HTML 被转义而非执行', !!(md && md.querySelector('script') === null && md.innerHTML.includes('&lt;script&gt;')))
+    // 增量更新：同一条消息追加流式内容，只更新局部且能解析新格式
+    D.applyEvent({ t: 'ev.message_delta', sessionId: 'test-session', messageId: 'md1', role: 'assistant', delta: '\n\n**追加内容**' })
+    D.renderMessages()
+    check('流式追加后 Markdown 增量更新', !!document.querySelector('#messages .msg.md strong') && document.querySelector('#messages .msg.md').textContent.includes('追加内容'))
+    // 用户消息不解析 Markdown，保留原样文本与换行
+    D.S.msgs = [{ id: 'u1', kind: 'msg', role: 'user', text: '**不是粗体**\n第二行' }]
+    D.renderMessages()
+    const uBubble = document.querySelector('#messages .msg.user')
+    check('用户消息保持纯文本', !!uBubble && !uBubble.classList.contains('md') && uBubble.textContent.includes('**不是粗体**') && uBubble.textContent.includes('\n第二行'), uBubble ? uBubble.textContent : 'none')
+
+    // 24c. 常用短语快捷发送
+    localStorage.removeItem('drc.quickPhrases')
+    D.S.quickPhrases = D.DEFAULT_QUICK_PHRASES.slice()
+    D.openQuickSheet()
+    check('短语面板能打开', D.el.quickWrap.hidden === false)
+    check('默认短语含示例', D.el.quickList.textContent.includes('我错过了最近的消息请汇总向我报告'), D.el.quickList.textContent.slice(0, 80))
+    D.closeQuickSheet()
+    check('短语面板能关闭', D.el.quickWrap.hidden === true)
+    D.S.current = 'test-session'
+    D.S.msgs = []
+    D.S.lastSent = null
+    D.el.msgInput.value = ''
+    D.sendQuickPhrase('我错过了最近的消息请汇总向我报告')
+    check('输入框空：点短语直接发送', D.S.msgs.length === 1 && D.S.msgs[0].role === 'user' && D.S.msgs[0].text === '我错过了最近的消息请汇总向我报告' && D.el.msgInput.value === '', 'msgs=' + D.S.msgs.length + ' input=' + D.el.msgInput.value)
+    D.el.msgInput.value = '我的草稿'
+    const beforeDraft = D.S.msgs.length
+    D.sendQuickPhrase('补充一句')
+    check('有草稿：追加到草稿不直接发', D.S.msgs.length === beforeDraft && D.el.msgInput.value === '我的草稿\n补充一句', JSON.stringify(D.el.msgInput.value))
+    D.openQuickEditor(-1)
+    D.el.quickInput.value = '自定义短语ABC'
+    D.saveQuickEditor()
+    check('新增自定义短语并持久化', D.S.quickPhrases.includes('自定义短语ABC') && JSON.parse(localStorage.getItem('drc.quickPhrases')).includes('自定义短语ABC'))
+    D.el.msgInput.value = ''
+
+    // 24d. 收到新消息不强制跳最新（上翻阅读时不打断，回底才恢复跟随）
+    const main = D.el.main
+    let mockScrollH = 1000
+    let mockTop = 0
+    Object.defineProperty(main, 'scrollHeight', { configurable: true, get: () => mockScrollH })
+    Object.defineProperty(main, 'clientHeight', { configurable: true, value: 300 })
+    Object.defineProperty(main, 'scrollTop', { configurable: true, get: () => mockTop, set: (v) => { mockTop = v } })
+    D.S.current = 'scroll-s'
+    D.S.msgs = []
+    D.S.cards = {}
+    D.S.qSel = {}
+    D.S.historyLoaded = true
+    D.S.pinnedToBottom = true
+    D.S.unreadNew = 0
+    D.applyEvent({ t: 'ev.message_delta', sessionId: 'scroll-s', messageId: 'sc1', role: 'assistant', delta: '第一条' })
+    D.renderMessages()
+    check('停在底部时跟随最新', mockTop === mockScrollH && D.S.pinnedToBottom === true, mockTop + '/' + mockScrollH)
+    mockTop = 120
+    mockScrollH = 1300
+    main.dispatchEvent(new Event('scroll'))
+    check('用户上翻后解除跟随', D.S.pinnedToBottom === false)
+    D.applyEvent({ t: 'ev.message_delta', sessionId: 'scroll-s', messageId: 'sc2', role: 'assistant', delta: '新来的回复' })
+    D.renderMessages()
+    check('上翻阅读时新消息不把页面拽到底', mockTop === 120 && D.S.pinnedToBottom === false, 'scrollTop=' + mockTop)
+    check('底部出现「有新消息」提示', D.el.newMsgBtn.hidden === false && D.el.newMsgBtn.textContent.includes('新消息'), D.el.newMsgBtn.textContent)
+    D.el.newMsgBtn.click()
+    check('点提示回到底部并恢复跟随', mockTop === mockScrollH && D.S.pinnedToBottom === true && D.S.unreadNew === 0 && D.el.newMsgBtn.hidden === true, mockTop + '/' + mockScrollH + ' hidden=' + D.el.newMsgBtn.hidden)
+    // 清掉前面的 RAF 可能带来的影响，后面进入异步发图用例
+    await new Promise((r) => setTimeout(r, 30))
+
+    // 24e. 发图：host_info 限额 / 压缩成 JPEG / 预览 / 发送 / 失败原因回显
+    D.S.current = 'img-s'
+    D.S.msgs = []
+    D.S.cards = {}
+    D.S.qSel = {}
+    D.S.historyLoaded = true
+    D.S.pendingImages = []
+    D.S.imgSendBusy = false
+    D.S.lastSent = null
+    D.applyEvent({ t: 'ev.host_info', host: { platform: 'test', pluginVersion: 'x' }, limits: { maxImageAttachments: 4, maxFileAttachments: 0, maxTextChars: 20000 } })
+    check('host_info 记下发图上限', D.S.limits.maxImageAttachments === 4 && D.S.hostInfoSeen === true)
+    D.syncImageBtn()
+    check('有发图能力时按钮可用', D.el.imgBtn.disabled === false)
+    const cv = document.createElement('canvas')
+    cv.width = 320
+    cv.height = 240
+    const g = cv.getContext('2d')
+    g.fillStyle = '#c33'
+    g.fillRect(0, 0, 320, 240)
+    g.fillStyle = '#fff'
+    g.fillRect(20, 20, 80, 40)
+    const blob = await new Promise((resolve) => cv.toBlob(resolve, 'image/png'))
+    const file = new File([blob], '测试图.png', { type: 'image/png' })
+    await D.addImagesFromFiles([file])
+    const pi = D.S.pendingImages[0]
+    check('选图后压缩成 JPEG', D.S.pendingImages.length === 1 && pi.mediaType === 'image/jpeg' && pi.name.endsWith('.jpg') && pi.data.startsWith('/9j'), pi ? pi.name + ' bytes=' + pi.bytes : 'none')
+    check('压缩后原始字节在 512KB 预算内', !!pi && pi.bytes > 100 && pi.bytes <= 512 * 1024, pi ? String(pi.bytes) : 'none')
+    check('预览条出现缩略图', D.el.imgPreview.hidden === false && D.el.imgPreview.querySelectorAll('.imgprev-item').length === 1)
+    D.el.msgInput.value = '看图'
+    D.cmdSendPrompt()
+    const sentMsg = D.S.msgs[D.S.msgs.length - 1]
+    check('发送后乐观气泡带 JPEG 缩略图', !!sentMsg && sentMsg.role === 'user' && Array.isArray(sentMsg.images) && sentMsg.images.length === 1 && sentMsg.images[0].mediaType === 'image/jpeg')
+    check('发送后清空已选图与预览', D.S.pendingImages.length === 0 && D.el.imgPreview.hidden === true)
+    check('乐观气泡当时显示缩略图', (() => { const im = document.querySelector('#messages .msg.user .msg-imgs img'); return !!im && im.src.startsWith('data:image/jpeg;base64,') })())
+    const wire = D.buildSendPromptCommand('cid-x', 'img-s', '看图', [{ name: 'a.jpg', mediaType: 'image/jpeg', data: 'AAAA', width: 10, height: 10 }])
+    check('cmd.send_prompt 线帧带 images 正确形状', wire.t === 'cmd.send_prompt' && wire.images.length === 1 && wire.images[0].name === 'a.jpg' && wire.images[0].mediaType === 'image/jpeg' && wire.images[0].width === 10 && wire.images[0].height === 10)
+    check('纯图片允许空正文', D.buildSendPromptCommand('cid-y', 'img-s', '', [{ name: 'a.jpg', mediaType: 'image/jpeg', data: 'AAAA', width: 1, height: 1 }]).text === '')
+    // 主机拒绝时把原因写回气泡
+    D.S.msgs = [{ id: 'fail-1', kind: 'msg', role: 'user', text: '图', pending: true }]
+    D.S.sendWait = { failcmd: 'fail-1' }
+    D.applyEvent({ t: 'ev.result', ok: false, cmdId: 'failcmd', message: '图太大，主机拒收' })
+    D.renderMessages()
+    const failBox = document.querySelector('#messages .msg-fail')
+    check('发送失败显示主机真实原因', !!failBox && failBox.textContent.includes('图太大，主机拒收'), failBox ? failBox.textContent : 'none')
+    // 主机不支持发图（上限 0）时按钮禁用
+    D.S.current = 'img-s'
+    D.applyEvent({ t: 'ev.host_info', host: {}, limits: { maxImageAttachments: 0, maxFileAttachments: 0, maxTextChars: 20000 } })
+    D.syncImageBtn()
+    check('主机上限 0 时发图按钮禁用', D.el.imgBtn.disabled === true)
+    check('整个发图用例期间没有页面脚本错误', errs.length === 0, errs.join(' | '))
+  } catch (e) {
+    check('新功能用例执行不抛错', false, String(e && (e.stack || e.message || e)))
   }
 
         dump()

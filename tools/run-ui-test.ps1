@@ -9,11 +9,15 @@ $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 $page = Join-Path $repo 'tools/ui-test.html'
 
-$browsers = @(
-  "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe",
-  "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe",
-  "$env:ProgramFiles\Google\Chrome\Application\chrome.exe",
-  "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe"
+$browsers = @()
+# 本机无头 Edge 有时静默退不出 DOM：优先用 Playwright 自带的 Chromium（有就用），再回退系统 Edge/Chrome
+$pwChrome = Get-ChildItem (Join-Path $env:LOCALAPPDATA 'ms-playwright\chromium-*\chrome-win64\chrome.exe') -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
+if ($pwChrome) { $browsers += $pwChrome.FullName }
+$browsers += @(
+  (Join-Path $env:ProgramFiles 'Microsoft\Edge\Application\msedge.exe'),
+  (Join-Path ${env:ProgramFiles(x86)} 'Microsoft\Edge\Application\msedge.exe'),
+  (Join-Path $env:ProgramFiles 'Google\Chrome\Application\chrome.exe'),
+  (Join-Path ${env:ProgramFiles(x86)} 'Google\Chrome\Application\chrome.exe')
 )
 $browser = $browsers | Where-Object { Test-Path $_ } | Select-Object -First 1
 if (-not $browser) { Write-Error "没找到 Edge/Chrome，装一个再来"; exit 1 }

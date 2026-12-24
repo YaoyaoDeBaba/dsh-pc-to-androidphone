@@ -7,6 +7,8 @@
 import nacl from 'tweetnacl'
 import sha512Module from 'js-sha512'
 import { findImagePaths } from './imgpath.js'
+import { renderMarkdown } from './markdown.js'
+import { stripGroupEnvelopeTail, groupEnvelopeTailStart } from './group-envelope.js'
 
 const sha512Fn = typeof sha512Module === 'function' ? sha512Module : sha512Module.sha512
 
@@ -96,6 +98,26 @@ function openRecord(key, record) {
   } catch (_) { return null }
 }
 
+/* ================= 常用短语 / 附件常量 ================= */
+const QUICK_PHRASE_KEY = 'drc.quickPhrases'
+const QUICK_PHRASE_MAX = 30
+const DEFAULT_QUICK_PHRASES = ['我错过了最近的消息请汇总向我报告', '现在做到哪一步了？', '先停一下，等我确认']
+function readQuickPhrases() {
+  try {
+    const raw = localStorage.getItem(QUICK_PHRASE_KEY)
+    if (raw === null || raw === undefined) return DEFAULT_QUICK_PHRASES.slice()
+    const parsed = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return DEFAULT_QUICK_PHRASES.slice()
+    return parsed.map((x) => String(x == null ? '' : x).trim()).filter(Boolean).slice(0, QUICK_PHRASE_MAX)
+  } catch (_) { return DEFAULT_QUICK_PHRASES.slice() }
+}
+function saveQuickPhrases(list) {
+  try { localStorage.setItem(QUICK_PHRASE_KEY, JSON.stringify(list.slice(0, QUICK_PHRASE_MAX))) } catch (_) {}
+}
+// 发图：协议层限额（与 @dsh-remote/protocol limits 同口径）
+const ATTACH_RAW_TOTAL_MAX = 512 * 1024
+const IMAGE_MAX_EDGE = 1600
+
 /* ================= 状态 ================= */
 const S = {
   ws: null,
@@ -158,6 +180,16 @@ const S = {
   listStamp: 0,              // 上次成功拿到会话列表的时刻
   lastInbound: 0,            // 最近一次从中继收到任何帧（链路看门狗用）
   deadAt: 0,                 // 上次判定「链路已死」的时刻（防重复重连）
+  // ── 手机端优化（2026-12-24）──
+  pinnedToBottom: true,      // 用户是否停在消息底部（false = 在翻旧消息，不强制跳最新）
+  unreadNew: 0,              // 非跟随状态下新到的消息条数（底部「有新消息 ↓」提示）
+  limits: { maxImageAttachments: 0, maxFileAttachments: 0, maxTextChars: 20000 },
+  hostInfoSeen: false,       // 收到过 ev.host_info（主机限额）没有
+  pendingImages: [],         // 已选待发的图片：{ name, mediaType, data, width, height, bytes, preview }
+  imgSendBusy: false,        // 正在解码/压缩图片（与「看图」的 imgBusy 路径表分开）
+  sendWait: {},              // cmdId → 乐观气泡 id（发送失败时回填错误）
+  quickPhrases: readQuickPhrases(),
+  quickEditing: null,        // 常用短语编辑器：null=关；-1=新增；>=0=编辑下标
 }
 /*
  * 手机端**没有**「派活助手 / 子代理监视器」了（2026-11-12 用户裁决）：
@@ -187,6 +219,7 @@ function initEls() {
   const ids = ['status', 'title', 'backBtn', 'pairView', 'listView', 'chatView', 'logCard',
     'pairCode', 'connectBtn', 'relayUrl', 'saveRelayBtn', 'sessions', 'refreshBtn', 'repairBtn', 'updateBtn',
     'messages', 'msgInput', 'sendBtn', 'stopBtn', 'composer', 'log', 'clearLog', 'logToggleBtn', 'main', 'reconnectBtn',
+    'newMsgBtn', 'imgPreview', 'imgFile', 'imgBtn', 'quickBtn', 'quickWrap', 'quickList', 'quickEditor', 'quickInput', 'quickSave', 'quickCancel', 'quickAdd', 'quickClose',
     'modelBtn', 'renameBtn', 'dlgWrap', 'dlgTitle', 'dlgInput', 'dlgOk', 'dlgCancel',
     'gearBtn', 'menuWrap', 'menuClose', 'confirmWrap', 'cfTitle', 'cfText', 'cfOk', 'cfCancel',
     'modelWrap', 'modelList', 'modelRefresh', 'modelClose',
@@ -328,8 +361,14 @@ function showView(name) {
   if (el.modelWrap) el.modelWrap.hidden = true
   if (el.menuWrap) el.menuWrap.hidden = true
   if (el.confirmWrap) { clearTimeout(S.cfTimer); S.cfTimer = 0; el.confirmWrap.hidden = true }
-  if (name === 'chat' && el.main) el.main.scrollTop = el.main.scrollHeight
+  if (name === 'chat' && el.main) {
+    S.pinnedToBottom = true
+    S.unreadNew = 0
+    syncNewMsgBtn()
+    el.main.scrollTop = el.main.scrollHeight
+  }
   if (el.reconnectBtn) el.reconnectBtn.hidden = !!S.paired
+  syncImageBtn()
   if (el.logToggleBtn) el.logToggleBtn.textContent = S.logOpen ? '📜 收起日志' : '📜 日志'
   fishSync()
 }
@@ -500,8 +539,35 @@ function renderSessions() {
 }
 
 /* ================= 消息渲染 ================= */
+const SCROLL_PIN_THRESHOLD = 48
+
+function isNearBottom() {
+  const main = el.main
+  if (!main) return true
+  return main.scrollHeight - main.scrollTop - main.clientHeight <= SCROLL_PIN_THRESHOLD
+}
+
 function autoScroll() {
   if (el.main) el.main.scrollTop = el.main.scrollHeight
+}
+
+function syncNewMsgBtn() {
+  const btn = el.newMsgBtn
+  if (!btn) return
+  if (S.unreadNew > 0 && !S.pinnedToBottom) {
+    btn.hidden = false
+    btn.textContent = S.unreadNew > 1 ? S.unreadNew + ' 条新消息 ↓' : '有新消息 ↓'
+  } else {
+    btn.hidden = true
+  }
+}
+
+/** 用户主动回到底部 / 自己发消息：恢复跟随最新并清掉未读提示。 */
+function jumpToLatest() {
+  S.pinnedToBottom = true
+  S.unreadNew = 0
+  syncNewMsgBtn()
+  autoScroll()
 }
 
 // 流式输出节流：一帧内多次 delta 只重绘一次，避免长回答卡顿
@@ -512,37 +578,125 @@ function scheduleRender() {
   requestAnimationFrame(() => { rafPending = false; renderMessages() })
 }
 
-function renderMessages() {
-  if (!el.messages) return
-  el.messages.innerHTML = ''
-  for (const m of S.msgs) {
-    const d = document.createElement('div')
-    d.className = 'msg ' + (m.kind === 'tool' ? 'tool' : (m.role || 'assistant'))
-    d.textContent = m.text
-    el.messages.appendChild(d)
-    // 助理/系统消息里出现的图片路径 → 一颗「点我看图」的按钮（用户消息不认：那是自己打的字）
-    // 兜住异常：看图出 bug 顶多没有按钮，绝不能把整页聊天气泡搞崩（这是用户的日常工具）
-    if (m.kind === 'msg' && m.role !== 'user' && m.text) {
-      try {
-        appendImageBits(d, m)
-      } catch (e) {
-        log('[看图] 渲染失败 ' + (e && e.message ? e.message : e))
-      }
+// 每个消息对象上一次渲染用的源文本/状态 → 增量更新只动变化的那一条
+let renderedNodes = []
+let renderedKeys = ''
+let renderedCardsKey = ''
+
+function displayTextOf(m) {
+  // 群消息尾巴只在显示层隐藏；m.text 原文保持不动（去重/缓存/回放都用原文）
+  const raw = m && typeof m.text === 'string' ? m.text : ''
+  return stripGroupEnvelopeTail(raw)
+}
+
+function messageRenderKey(m) {
+  return String(m.id || '') + '|' + (m.kind || '') + '|' + (m.role || '') + '|' + (m.pending ? '1' : '0') + '|' + (m.failed || '') + '|' + ((m.images && m.images.length) || 0)
+}
+
+function messageStateSig(m) {
+  return String(m.text || '') + '\u0000' + (m.pending ? '1' : '0') + '\u0000' + (m.failed || '')
+}
+
+function appendUserImages(d, m) {
+  if (!m || !Array.isArray(m.images) || m.images.length === 0) return
+  const wrap = document.createElement('div')
+  wrap.className = 'msg-imgs'
+  for (const im of m.images) {
+    if (!im || typeof im.data !== 'string' || !im.data) continue
+    const img = document.createElement('img')
+    img.src = 'data:' + (im.mediaType || 'image/jpeg') + ';base64,' + im.data
+    img.alt = im.name || '图片'
+    wrap.appendChild(img)
+  }
+  if (wrap.childNodes.length) d.appendChild(wrap)
+}
+
+function renderMessageBody(d, m) {
+  const raw = typeof m.text === 'string' ? m.text : ''
+  const display = displayTextOf(m)
+  const isTool = m.kind === 'tool'
+  const isUser = m.role === 'user'
+  // 助理/系统消息走 Markdown 富文本；用户消息保留纯文本（pre-wrap 保换行），与桌面端用户气泡口径一致
+  const rich = !isTool && !isUser && raw !== ''
+  d.className = 'msg ' + (isTool ? 'tool' : (m.role || 'assistant')) + (rich ? ' md' : '') + (m.pending ? ' pending' : '')
+  d.innerHTML = ''
+  if (rich) {
+    const hit = msgHtmlCache.get(m)
+    if (hit && hit.text === display) {
+      d.innerHTML = hit.html
+    } else {
+      const html = renderMarkdown(display)
+      msgHtmlCache.set(m, { text: display, html })
+      d.innerHTML = html
+    }
+  } else {
+    d.textContent = display
+  }
+  if (!isTool && isUser) appendUserImages(d, m)
+  // 助理/系统消息里出现的图片路径 → 一颗「点我看图」的按钮（用户消息不认：那是自己打的字）
+  if (!isTool && !isUser && raw) {
+    try {
+      appendImageBits(d, m)
+    } catch (e) {
+      log('[看图] 渲染失败 ' + (e && e.message ? e.message : e))
     }
   }
-  // 空状态：至少告诉用户"这里没内容"，而不是一片空白
-  if (!S.msgs.length && Object.keys(S.cards).length === 0) {
-    const d = document.createElement('div')
-    d.className = 'muted'
-    d.textContent = S.historyLoaded ? '（这个会话没有消息）' : '加载中…'
-    el.messages.appendChild(d)
+  if (m.failed) {
+    const err = document.createElement('div')
+    err.className = 'msg-fail'
+    err.textContent = '发送失败：' + String(m.failed)
+    d.appendChild(err)
   }
-  // 当前会话里还挂着的卡（审批 / 提问）
-  for (const [rid, card] of Object.entries(S.cards)) {
-    if (card.sessionId && card.sessionId !== S.current) continue
-    el.messages.appendChild(renderCard(rid, card))
+  d.__sig = messageStateSig(m)
+}
+
+const msgHtmlCache = new WeakMap()
+
+function renderMessages() {
+  if (!el.messages) return
+  const main = el.main
+  const wasPinned = S.pinnedToBottom
+  const prevTop = main ? main.scrollTop : 0
+  const cardsKey = Object.keys(S.cards)
+    .filter((rid) => { const c = S.cards[rid]; return c && (!c.sessionId || c.sessionId === S.current) })
+    .map((rid) => rid + ':' + ((S.cards[rid] && S.cards[rid].kind) || '')).join('|') + '::' + JSON.stringify(S.qSel || {})
+  const empty = !S.msgs.length && Object.keys(S.cards).length === 0
+  const keys = (empty ? 'empty|' : '') + S.msgs.map(messageRenderKey).join(';') + '||' + cardsKey
+  const needFull = keys !== renderedKeys || renderedNodes.length !== S.msgs.length
+  if (needFull) {
+    const frag = document.createDocumentFragment()
+    renderedNodes = []
+    for (const m of S.msgs) {
+      const d = document.createElement('div')
+      renderMessageBody(d, m)
+      frag.appendChild(d)
+      renderedNodes.push(d)
+    }
+    if (empty) {
+      const d = document.createElement('div')
+      d.className = 'muted'
+      d.textContent = S.historyLoaded ? '（这个会话没有消息）' : '加载中…'
+      frag.appendChild(d)
+    }
+    for (const [rid, card] of Object.entries(S.cards)) {
+      if (card.sessionId && card.sessionId !== S.current) continue
+      frag.appendChild(renderCard(rid, card))
+    }
+    el.messages.innerHTML = ''
+    el.messages.appendChild(frag)
+    renderedKeys = keys
+    renderedCardsKey = cardsKey
+  } else {
+    for (let i = 0; i < S.msgs.length; i++) {
+      const m = S.msgs[i]
+      const d = renderedNodes[i]
+      if (d && d.__sig !== messageStateSig(m)) renderMessageBody(d, m)
+    }
   }
-  autoScroll()
+  // 只有用户停在底部（跟随最新）时才滚到底；上翻阅读旧消息时保持原位置，不打断
+  if (wasPinned) autoScroll()
+  else if (main) main.scrollTop = prevTop
+  syncNewMsgBtn()
   scheduleCacheSave()
 }
 
@@ -779,6 +933,7 @@ async function loadImage(path, btn, requester) {
     if (!parts.length) throw new Error('这张图是空的')
     const url = URL.createObjectURL(new Blob(parts, { type: mime }))
     S.imgCache[path] = { url, name, bytes: total }
+    renderedKeys = ''   // 缓存变了：强制整表重画一次，把按钮换成图片
     renderMessages()
     setStatus('图已取到（' + Math.max(1, Math.round(total / 1024)) + 'KB）', '#3ecf8e')
   } catch (e) {
@@ -1170,7 +1325,8 @@ function saveCache(id, msgs) {
     if (!m || m.kind === 'tool') continue
     const text = String(m.text || '')
     if (chars + text.length > CACHE_MAX_CHARS && keep.length > 0) break
-    keep.unshift(m)
+    // 发图只要求「发送当时显示缩略图」：缓存不带图片 base64，避免把 localStorage 配额打满
+    keep.unshift(m.images ? { ...m, images: undefined } : m)
     chars += text.length
   }
   const box = { at: Date.now(), msgs: keep }
@@ -1307,6 +1463,12 @@ function openSession(id, title) {
   S.lastSent = null
   S.nextBeforeSeq = undefined
   S.earlierBusy = false
+  S.pinnedToBottom = true
+  S.unreadNew = 0
+  S.pendingImages = []
+  S.imgSendBusy = false
+  renderImagePreview()
+  syncNewMsgBtn()
   if (el.earlierWrap) el.earlierWrap.hidden = true
   showView('chat')
   renderMessages()
@@ -1327,6 +1489,12 @@ function goBack() {
   S.lastSent = null
   S.nextBeforeSeq = undefined
   S.earlierBusy = false
+  S.pinnedToBottom = true
+  S.unreadNew = 0
+  S.pendingImages = []
+  S.imgSendBusy = false
+  renderImagePreview()
+  syncNewMsgBtn()
   if (el.earlierWrap) el.earlierWrap.hidden = true
   clearOpenSession()
   showView('list')
@@ -1348,14 +1516,309 @@ function setComposerTyping(on) {
   box.classList.toggle('typing', next)
 }
 
+/* ================= 常用短语快捷发送（2026-12-24） ================= */
+function renderQuickSheet() {
+  if (!el.quickList) return
+  el.quickList.innerHTML = ''
+  if (!S.quickPhrases.length) {
+    const empty = document.createElement('div')
+    empty.className = 'muted'
+    empty.textContent = '还没有常用短语，点下面「＋ 新增短语」加一条。'
+    el.quickList.appendChild(empty)
+    return
+  }
+  S.quickPhrases.forEach((phrase, idx) => {
+    const row = document.createElement('div')
+    row.className = 'qrow'
+    const send = document.createElement('button')
+    send.type = 'button'
+    send.className = 'qsend'
+    send.textContent = phrase
+    send.title = '点一下发送这条短语'
+    send.onclick = () => sendQuickPhrase(phrase)
+    const edit = document.createElement('button')
+    edit.type = 'button'
+    edit.className = 'qmini'
+    edit.textContent = '改'
+    edit.title = '编辑这条短语'
+    edit.onclick = () => openQuickEditor(idx)
+    const del = document.createElement('button')
+    del.type = 'button'
+    del.className = 'qmini'
+    del.textContent = '删'
+    del.title = '删除这条短语'
+    del.onclick = () => {
+      S.quickPhrases.splice(idx, 1)
+      saveQuickPhrases(S.quickPhrases)
+      if (S.quickEditing === idx) closeQuickEditor()
+      renderQuickSheet()
+    }
+    row.appendChild(send)
+    row.appendChild(edit)
+    row.appendChild(del)
+    el.quickList.appendChild(row)
+  })
+}
+function closeQuickEditor() {
+  S.quickEditing = null
+  if (el.quickEditor) el.quickEditor.hidden = true
+  if (el.quickInput) el.quickInput.value = ''
+}
+function openQuickEditor(index) {
+  S.quickEditing = index
+  if (!el.quickEditor) return
+  el.quickEditor.hidden = false
+  if (el.quickInput) {
+    el.quickInput.value = index >= 0 ? (S.quickPhrases[index] || '') : ''
+    try { el.quickInput.focus() } catch (_) {}
+  }
+}
+function saveQuickEditor() {
+  const val = String(el.quickInput?.value || '').trim()
+  if (!val) return
+  const idx = S.quickEditing
+  if (idx === null || idx === undefined) return
+  if (idx < 0) {
+    if (S.quickPhrases.length >= QUICK_PHRASE_MAX) { log('[短语] 最多保存 ' + QUICK_PHRASE_MAX + ' 条'); return }
+    S.quickPhrases.push(val)
+  } else if (S.quickPhrases[idx] !== undefined) {
+    S.quickPhrases[idx] = val
+  }
+  saveQuickPhrases(S.quickPhrases)
+  closeQuickEditor()
+  renderQuickSheet()
+}
+function openQuickSheet() {
+  if (!el.quickWrap) return
+  closeQuickEditor()
+  renderQuickSheet()
+  el.quickWrap.hidden = false
+}
+function closeQuickSheet() {
+  if (el.quickWrap) el.quickWrap.hidden = true
+  closeQuickEditor()
+}
+/** 点短语：输入框空 → 填入并直接发送；有草稿 → 追加到草稿末尾、聚焦输入框，不直接发（避免丢草稿）。 */
+function sendQuickPhrase(text) {
+  const phrase = String(text || '').trim()
+  if (!phrase) return
+  closeQuickSheet()
+  if (!S.current) return
+  const draft = String(el.msgInput?.value || '')
+  if (draft.trim() !== '') {
+    if (el.msgInput) el.msgInput.value = draft.replace(/\s+$/, '') + '\n' + phrase
+    try { el.msgInput?.focus() } catch (_) {}
+    return
+  }
+  if (el.msgInput) el.msgInput.value = phrase
+  cmdSendPrompt()
+}
+
+/* ================= 发图（2026-12-24）：选择 → 压缩 JPEG → 预览 → cmd.send_prompt.images ================= */
+function base64Bytes(b64) {
+  const s = String(b64 || '')
+  return Math.floor(s.length * 3 / 4) - (s.endsWith('==') ? 2 : (s.endsWith('=') ? 1 : 0))
+}
+
+function syncImageBtn() {
+  const btn = el.imgBtn
+  if (!btn) return
+  const max = Math.max(0, Number(S.limits.maxImageAttachments) || 0)
+  const full = max > 0 && S.pendingImages.length >= max
+  btn.disabled = !S.current || max <= 0 || S.imgSendBusy || full
+  btn.title = !S.current
+    ? '先进聊天会话'
+    : max <= 0
+      ? '主机未开启或未上报发图能力'
+      : full
+        ? '已选满 ' + max + ' 张'
+        : '发图（最多 ' + max + ' 张，自动压成 JPEG）'
+}
+
+function renderImagePreview() {
+  const box = el.imgPreview
+  if (!box) return
+  box.innerHTML = ''
+  if (!S.pendingImages.length) {
+    box.hidden = true
+    syncImageBtn()
+    return
+  }
+  box.hidden = false
+  S.pendingImages.forEach((im, idx) => {
+    const item = document.createElement('div')
+    item.className = 'imgprev-item'
+    const img = document.createElement('img')
+    img.src = im.preview
+    img.alt = im.name || '图片'
+    const x = document.createElement('button')
+    x.type = 'button'
+    x.className = 'imgprev-x'
+    x.textContent = '×'
+    x.title = '移除这张图片'
+    x.onclick = () => {
+      S.pendingImages.splice(idx, 1)
+      renderImagePreview()
+      syncImageBtn()
+    }
+    item.appendChild(img)
+    item.appendChild(x)
+    box.appendChild(item)
+  })
+  const hint = document.createElement('span')
+  hint.className = 'imgprev-hint'
+  hint.textContent = S.pendingImages.length + '/' + Math.max(0, Number(S.limits.maxImageAttachments) || 0) + ' 张 · 自动压成 JPEG'
+  box.appendChild(hint)
+  syncImageBtn()
+}
+
+function chooseImages() {
+  if (!S.current) return
+  const max = Math.max(0, Number(S.limits.maxImageAttachments) || 0)
+  if (max <= 0) { log('[发图] 主机未开启发图或还没收到主机限额'); return }
+  if (S.imgSendBusy) { log('[发图] 上一批图片还在处理中…'); return }
+  if (S.pendingImages.length >= max) { log('[发图] 最多只能发 ' + max + ' 张图片'); return }
+  if (el.imgFile) {
+    el.imgFile.value = ''
+    el.imgFile.click()
+  }
+}
+
+async function loadImageSource(file) {
+  if (typeof createImageBitmap === 'function') {
+    try {
+      const bmp = await createImageBitmap(file)
+      return {
+        w: bmp.width,
+        h: bmp.height,
+        draw: (ctx, w, h) => ctx.drawImage(bmp, 0, 0, w, h),
+        cleanup: () => { try { if (bmp.close) bmp.close() } catch (_) {} },
+      }
+    } catch (_) { /* 回退 <img> */ }
+  }
+  return await new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file)
+    const img = new Image()
+    img.onload = () => resolve({
+      w: img.naturalWidth || img.width,
+      h: img.naturalHeight || img.height,
+      draw: (ctx, w, h) => ctx.drawImage(img, 0, 0, w, h),
+      cleanup: () => { try { URL.revokeObjectURL(url) } catch (_) {} },
+    })
+    img.onerror = () => { try { URL.revokeObjectURL(url) } catch (_) {}; reject(new Error('无法解码图片')) }
+    img.src = url
+  })
+}
+
+/** 把一张图片压成 JPEG 并保证 base64 解码后的原始字节 ≤ targetBytes。 */
+async function compressImageFile(file, targetBytes) {
+  const src = await loadImageSource(file)
+  try {
+    if (!src.w || !src.h) throw new Error('图片尺寸异常')
+    const scale = Math.min(1, IMAGE_MAX_EDGE / Math.max(src.w, src.h))
+    let w = Math.max(1, Math.round(src.w * scale))
+    let h = Math.max(1, Math.round(src.h * scale))
+    const canvas = document.createElement('canvas')
+    const ctx = canvas.getContext('2d')
+    if (!ctx) throw new Error('浏览器不支持画布压缩')
+    const qualities = [0.92, 0.84, 0.75, 0.65, 0.55, 0.45, 0.35]
+    for (let attempt = 0; attempt < 8; attempt++) {
+      canvas.width = w
+      canvas.height = h
+      ctx.fillStyle = '#ffffff'
+      ctx.fillRect(0, 0, w, h)
+      src.draw(ctx, w, h)
+      for (const q of qualities) {
+        const url = canvas.toDataURL('image/jpeg', q)
+        const comma = url.indexOf(',')
+        if (comma < 0) continue
+        const b64 = url.slice(comma + 1)
+        if (base64Bytes(b64) <= targetBytes) return { data: b64, width: w, height: h }
+      }
+      w = Math.max(1, Math.round(w * 0.8))
+      h = Math.max(1, Math.round(h * 0.8))
+      if (Math.max(w, h) < 120) break
+    }
+    throw new Error('压缩后仍超过大小限制')
+  } finally {
+    try { src.cleanup() } catch (_) {}
+  }
+}
+
+async function addImagesFromFiles(files) {
+  const list = Array.from(files || []).filter((f) => f && /^image\//i.test(f.type || ''))
+  if (!list.length) return
+  const max = Math.max(0, Number(S.limits.maxImageAttachments) || 0)
+  if (max <= 0) { log('[发图] 主机未开启发图或还没收到主机限额'); return }
+  const room = max - S.pendingImages.length
+  if (room <= 0) { log('[发图] 最多只能发 ' + max + ' 张图片'); return }
+  const picked = list.slice(0, room)
+  if (list.length > room) log('[发图] 最多 ' + max + ' 张，已忽略多选的 ' + (list.length - room) + ' 张')
+  S.imgSendBusy = true
+  syncImageBtn()
+  try {
+    for (let i = 0; i < picked.length; i++) {
+      const used = S.pendingImages.reduce((n, x) => n + (x.bytes || 0), 0)
+      const slots = S.pendingImages.length + (picked.length - i)
+      const remain = ATTACH_RAW_TOTAL_MAX * 0.94 - used
+      if (remain < 8 * 1024) { log('[发图] 图片总大小额度不够了，少选几张或先移除已选的'); break }
+      const target = Math.max(8 * 1024, Math.min(512 * 1024, Math.floor(remain / Math.max(1, slots))))
+      const file = picked[i]
+      try {
+        const out = await compressImageFile(file, target)
+        const base = String(file.name || 'photo').replace(/\.[^.]+$/, '') || 'photo'
+        S.pendingImages.push({
+          name: base.slice(0, 60) + '.jpg',
+          mediaType: 'image/jpeg',
+          data: out.data,
+          width: out.width,
+          height: out.height,
+          bytes: base64Bytes(out.data),
+          preview: 'data:image/jpeg;base64,' + out.data,
+        })
+      } catch (e) {
+        log('[发图] ' + (file.name || '图片') + ' 处理失败：' + (e && e.message ? e.message : e))
+      }
+    }
+  } finally {
+    S.imgSendBusy = false
+    syncImageBtn()
+    renderImagePreview()
+  }
+}
+
+/** 构造 cmd.send_prompt 线帧（纯函数，便于自测核对 images 字段形状）。 */
+function buildSendPromptCommand(cmdId, sessionId, text, images) {
+  const payload = { t: 'cmd.send_prompt', cmdId, sessionId, text }
+  if (Array.isArray(images) && images.length > 0) {
+    payload.images = images.map((x) => ({ name: x.name, mediaType: 'image/jpeg', data: x.data, width: x.width, height: x.height }))
+  }
+  return payload
+}
+
 function cmdSendPrompt() {
   const text = (el.msgInput?.value || '').trim()
-  if (!text || !S.current) return
+  const imgs = S.pendingImages.slice()
+  if ((!text && imgs.length === 0) || !S.current) return
+  if (S.imgSendBusy) { log('[发图] 图片还在处理中，稍等…'); return }
   el.msgInput.value = ''
+  S.pendingImages = []
+  renderImagePreview()
   S.lastSent = { text, at: Date.now() }
-  S.msgs.push({ id: 'me_' + Date.now(), kind: 'msg', role: 'user', text, pending: true, at: Date.now() })
+  // 自己发消息 → 回到底部跟随最新
+  S.pinnedToBottom = true
+  S.unreadNew = 0
+  const msg = { id: 'me_' + Date.now(), kind: 'msg', role: 'user', text, pending: !!text, at: Date.now() }
+  if (imgs.length) {
+    msg.images = imgs.map((x) => ({ name: x.name, mediaType: 'image/jpeg', data: x.data, width: x.width, height: x.height }))
+  }
+  S.msgs.push(msg)
   renderMessages()
-  sendSealed({ t: 'cmd.send_prompt', cmdId: nextCmdId(), sessionId: S.current, text })
+  autoScroll()
+  const cmdId = nextCmdId()
+  S.cmdNames[cmdId] = 'send_prompt'
+  S.sendWait[cmdId] = msg.id
+  sendSealed(buildSendPromptCommand(cmdId, S.current, text, imgs))
 }
 
 function cmdInterrupt() {
@@ -1380,7 +1843,15 @@ function applyEvent(p) {
   }
   if (t === 'ev.keep_awake_state') return
   if (t === 'ev.host_info') {
-    log('[host] ' + (p.host?.platform || '') + ' ' + (p.host?.pluginVersion || ''))
+    const lim = p.limits && typeof p.limits === 'object' ? p.limits : {}
+    S.limits = {
+      maxImageAttachments: Math.max(0, Number(lim.maxImageAttachments) || 0),
+      maxFileAttachments: Math.max(0, Number(lim.maxFileAttachments) || 0),
+      maxTextChars: Math.max(1, Number(lim.maxTextChars) || 20000),
+    }
+    S.hostInfoSeen = true
+    log('[host] ' + (p.host?.platform || '') + ' ' + (p.host?.pluginVersion || '') + ' · 发图上限=' + S.limits.maxImageAttachments)
+    syncImageBtn()
     return
   }
   if (t === 'ev.result') {
@@ -1410,6 +1881,17 @@ function applyEvent(p) {
     const d = p.data && typeof p.data === 'object' ? p.data : null
     const wanted = S.cmdNames[p.cmdId]
     if (wanted) delete S.cmdNames[p.cmdId]
+    if (S.sendWait && S.sendWait[p.cmdId]) {
+      const midSent = S.sendWait[p.cmdId]
+      delete S.sendWait[p.cmdId]
+      const mm = S.msgs.find((x) => x.id === midSent)
+      if (p.ok === false && mm) {
+        mm.pending = false
+        mm.failed = String(p.message || '发送失败')
+        renderMessages()
+        log('[发送失败] ' + mm.failed)
+      }
+    }
     if (p.ok === false) {
       log('[result] FAIL ' + (p.message || '') + (wanted ? '（' + wanted + '）' : ''))
       if (wanted === 'models') {
@@ -1417,7 +1899,8 @@ function applyEvent(p) {
         renderModelSheet()
       }
       if (wanted === 'new_session') clearNewBusy()
-      setStatus(wanted ? '失败：重启 DSH 再试' : String(p.message || '失败了').slice(0, 34), '#e0a83a')
+      if (wanted === 'send_prompt') setStatus('发送失败：' + String(p.message || '未知原因').slice(0, 26), '#e0a83a')
+      else setStatus(wanted ? '失败：重启 DSH 再试' : String(p.message || '失败了').slice(0, 34), '#e0a83a')
     }
     if (d) {
       // 模型清单（cmd.get_models 的回执）
@@ -1557,15 +2040,18 @@ function applyEvent(p) {
             log('[去重] 同文本用户消息只保留一个气泡')
           }
         }
+        let newUserMsg = false
         if (!m) {
           // 空正文的用户帧同样不建气泡（纯图片的 splice 之类）
           if (!text) break
           m = { id: mid, kind: 'msg', role: 'user', text, at: Date.now() }
           S.msgs.push(m)
+          newUserMsg = true
         } else if (text && m.text !== text && text.startsWith(m.text)) {
           m.text = text
         }
         if (p.done) m.done = true
+        if (newUserMsg && !S.replaying && !S.pinnedToBottom) { S.unreadNew += 1; syncNewMsgBtn() }
         scheduleRender()
         break
       }
@@ -1573,6 +2059,7 @@ function applyEvent(p) {
       // —— 助理 / 其它角色：原有流式拼接 ——
       const deltaText = typeof p.delta === 'string' ? p.delta : ''
       let m = S.msgs.find(x => x.id === mid && x.kind !== 'tool')
+      let newAssistantMsg = false
       if (!m) {
         // 空正文的帧**不建气泡**：工具步一步正文都没出时主机会补一帧「只收尾」的空 delta，
         // 而工具行已经不往手机同步了 —— 这种帧建出来就是一条永远空着的气泡。
@@ -1580,10 +2067,17 @@ function applyEvent(p) {
         if (!deltaText) break
         m = { id: mid, kind: 'msg', role: p.role || 'assistant', text: '' }
         S.msgs.push(m)
+        newAssistantMsg = true
       }
       if (deltaText) m.text += deltaText
       if (p.role) m.role = p.role
       if (p.done) m.done = true
+      // 用户上翻阅读旧消息时，新到的内容只计入「有新消息 ↓」，不把页面拽到底
+      if (deltaText && !S.replaying && !S.pinnedToBottom) {
+        if (newAssistantMsg) S.unreadNew += 1
+        else S.unreadNew = Math.max(S.unreadNew, 1)
+        syncNewMsgBtn()
+      }
       S.fishTalkUntil = Date.now() + 2500
       S.fishAnswerUntil = Date.now() + 3000
       S.lastAct[sid || S.current] = Date.now()
@@ -1654,6 +2148,12 @@ function applyEvent(p) {
       const prevHeight = earlier && main ? main.scrollHeight : 0
       const prevTop = earlier && main ? main.scrollTop : 0
       const pendingKeep = earlier ? [] : S.msgs.filter((m) => m.pending)
+      if (earlier) {
+        // 翻更早一页：保持「不跟随最新」，渲染后按行位补偿滚动，别被自动滚底打断
+        S.pinnedToBottom = false
+        S.unreadNew = 0
+        syncNewMsgBtn()
+      }
       if (earlier) S.msgs = []
       else { S.msgs = []; S.historyLoaded = true }
       S.replaying = true
@@ -1674,6 +2174,7 @@ function applyEvent(p) {
       syncEarlierBtn()
       // 顶上插了一页，要还原来「看着同一行」的滚动位置，否则会瞬间跳到会话开头。
       if (main && earlier) main.scrollTop = prevTop + (main.scrollHeight - prevHeight)
+      if (earlier) { S.pinnedToBottom = false; syncNewMsgBtn() }
       break
     }
     case 'ev.todo': {
@@ -2379,6 +2880,30 @@ function initFish() {
   }, 400)
 }
 
+/** 代码块复制：优先 navigator.clipboard，不可用（file:// 老 WebView）退回临时 textarea。 */
+function copyPlainText(text, done) {
+  const fallback = () => {
+    try {
+      const ta = document.createElement('textarea')
+      ta.value = text
+      ta.style.position = 'fixed'
+      ta.style.opacity = '0'
+      document.body.appendChild(ta)
+      ta.select()
+      document.execCommand('copy')
+      ta.remove()
+      if (done) done()
+    } catch (_) {}
+  }
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      navigator.clipboard.writeText(text).then(() => { if (done) done() }).catch(fallback)
+      return
+    }
+  } catch (_) {}
+  fallback()
+}
+
 function boot() {
   initEls()
   initFish()
@@ -2412,6 +2937,48 @@ function boot() {
   el.sendBtn?.addEventListener('click', cmdSendPrompt)
   el.earlierBtn?.addEventListener('click', loadEarlier)
   el.stopBtn?.addEventListener('click', cmdInterrupt)
+  // 消息滚动跟随：用户上翻阅读旧消息时解除「跟随最新」，回到底部再恢复
+  el.main?.addEventListener('scroll', () => {
+    const near = isNearBottom()
+    if (near) {
+      const changed = !S.pinnedToBottom || S.unreadNew > 0
+      S.pinnedToBottom = true
+      S.unreadNew = 0
+      if (changed) syncNewMsgBtn()
+    } else if (S.pinnedToBottom) {
+      S.pinnedToBottom = false
+      syncNewMsgBtn()
+    }
+  }, { passive: true })
+  el.newMsgBtn?.addEventListener('click', jumpToLatest)
+  // Markdown 代码块复制（事件委托）
+  el.messages?.addEventListener('click', (ev) => {
+    const target = ev.target
+    const btn = target && typeof target.closest === 'function' ? target.closest('.md-copy') : null
+    if (!btn) return
+    const wrap = btn.closest('.md-code-wrap')
+    const code = wrap ? wrap.querySelector('pre code') : null
+    if (!code) return
+    copyPlainText(String(code.textContent || ''), () => {
+      btn.textContent = '已复制'
+      setTimeout(() => { btn.textContent = '复制' }, 1200)
+    })
+  })
+  // 发图：选图 / 文件选择回填
+  el.imgBtn?.addEventListener('click', chooseImages)
+  el.imgFile?.addEventListener('change', (e) => {
+    const files = el.imgFile && el.imgFile.files ? el.imgFile.files : null
+    void addImagesFromFiles(files)
+    if (el.imgFile) el.imgFile.value = ''
+  })
+  // 常用短语面板
+  el.quickBtn?.addEventListener('click', openQuickSheet)
+  el.quickClose?.addEventListener('click', closeQuickSheet)
+  el.quickWrap?.addEventListener('click', (e) => { if (e.target === el.quickWrap) closeQuickSheet() })
+  el.quickAdd?.addEventListener('click', () => openQuickEditor(-1))
+  el.quickSave?.addEventListener('click', saveQuickEditor)
+  el.quickCancel?.addEventListener('click', closeQuickEditor)
+  el.quickInput?.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); saveQuickEditor() } })
   // 回车 = 换行（textarea 的默认行为，不拦）。发送改成 Ctrl/Cmd+Enter：
   // 长文本里回车就发出去，是手机上最容易误触的一件事。
   el.msgInput?.addEventListener('keydown', (e) => {
@@ -2425,7 +2992,7 @@ function boot() {
   el.msgInput?.addEventListener('blur', () => setComposerTyping(false))
   // ⚠️ 按钮必须在 `pointerdown` 上拦默认：否则手指按下去先触发输入框 blur
   // （输入态收起、按钮瞬间挪位），紧接着的 click 就落在空地上了。
-  for (const btn of [el.sendBtn, el.stopBtn]) {
+  for (const btn of [el.sendBtn, el.stopBtn, el.imgBtn, el.quickBtn]) {
     btn?.addEventListener('pointerdown', (e) => { e.preventDefault() })
   }
 
@@ -2497,6 +3064,9 @@ function boot() {
 
   setStatus('未连接')
   syncStopBtn()
+  syncImageBtn()
+  renderImagePreview()
+  syncNewMsgBtn()
   log('客户端已加载，中继: ' + S.relay)
 
   // 链路看门狗（坑在「半开连接」）：Android WebView 退到后台后，socket 常常既没
@@ -2521,6 +3091,6 @@ if (document.readyState === 'loading') {
 
 // 调试/自测挂钩：无头浏览器里可以直接灌事件、检查 DOM（不影响正常使用）
 try {
-  globalThis.__drc = { S, el, applyEvent, handleFrame, renderSessions, renderModelSheet, showView, openSession, goBack, effectiveModel, modelBadgeText, cmdNewSession, findEmptySession, loadImage, findImagePaths, renderMessages, fishSync, fishSay, fishState, FISH_POOLS, fishFrameAt, fishSpriteOffset, FISH_SPRITES, historyCmd, loadEarlier, HISTORY_PAGE_LIMIT, readCache, saveCache, updateRunBanner, syncStopBtn, refreshSessions, fmtAgo, fmtElapsed, runProgressText, checkLinkAlive }
+  globalThis.__drc = { S, el, applyEvent, handleFrame, renderSessions, renderModelSheet, showView, openSession, goBack, effectiveModel, modelBadgeText, cmdNewSession, findEmptySession, loadImage, findImagePaths, renderMessages, fishSync, fishSay, fishState, FISH_POOLS, fishFrameAt, fishSpriteOffset, FISH_SPRITES, historyCmd, loadEarlier, HISTORY_PAGE_LIMIT, readCache, saveCache, updateRunBanner, syncStopBtn, refreshSessions, fmtAgo, fmtElapsed, runProgressText, checkLinkAlive, renderMarkdown, stripGroupEnvelopeTail, groupEnvelopeTailStart, isNearBottom, jumpToLatest, syncNewMsgBtn, syncImageBtn, renderImagePreview, addImagesFromFiles, compressImageFile, base64Bytes, chooseImages, openQuickSheet, closeQuickSheet, sendQuickPhrase, renderQuickSheet, openQuickEditor, saveQuickEditor, cmdSendPrompt, DEFAULT_QUICK_PHRASES, buildSendPromptCommand }
 } catch (_) {}
 

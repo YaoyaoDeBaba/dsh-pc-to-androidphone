@@ -2,9 +2,14 @@ package com.dsh.remote;
 
 import android.annotation.SuppressLint;
 import android.app.Activity;
+import android.content.ClipData;
 import android.content.Intent;
 import android.graphics.Color;
+import android.net.Uri;
 import android.os.Bundle;
+import android.webkit.ValueCallback;
+import android.webkit.WebChromeClient;
+import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -19,6 +24,8 @@ public class MainActivity extends Activity {
 
     private WebView webView;
     private long lastUpdateCheck = 0;
+    private ValueCallback<Uri[]> filePathCallback;
+    private static final int REQUEST_FILE_CHOOSER = 5101;
 
     /** 打开/回到前台时检查更新；30 秒内不重复弹，避免叠弹窗。 */
     private void checkUpdateIfStale() {
@@ -55,7 +62,43 @@ public class MainActivity extends Activity {
         s.setMediaPlaybackRequiresUserGesture(false);
         s.setCacheMode(WebSettings.LOAD_DEFAULT);
 
-        webView.setWebViewClient(new WebViewClient());
+        // 链接（Markdown 里的 http/https/mailto）交给系统浏览器/邮件处理，别把 WebView 本身导航走
+        webView.setWebViewClient(new WebViewClient() {
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                return openExternal(request.getUrl());
+            }
+
+            @Override
+            @SuppressWarnings("deprecation")
+            public boolean shouldOverrideUrlLoading(WebView view, String url) {
+                return openExternal(Uri.parse(url));
+            }
+        });
+
+        // 发图：<input type="file"> 需要 WebChromeClient 弹出系统相册选择器（SAF，不需要存储权限）
+        webView.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback, WebChromeClient.FileChooserParams params) {
+                if (filePathCallback != null) {
+                    filePathCallback.onReceiveValue(null);
+                    filePathCallback = null;
+                }
+                filePathCallback = callback;
+                try {
+                    Intent intent = params.createIntent();
+                    if (params.getMode() == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE) {
+                        intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                    }
+                    startActivityForResult(intent, REQUEST_FILE_CHOOSER);
+                    return true;
+                } catch (Exception e) {
+                    filePathCallback = null;
+                    if (callback != null) callback.onReceiveValue(null);
+                    return false;
+                }
+            }
+        });
 
         webView.loadUrl("file:///android_asset/index.html");
 
@@ -101,6 +144,43 @@ public class MainActivity extends Activity {
         // 启动时静默查一次有没有新版本；顺便清理 24 小时前的旧更新包
         UpdateManager.cleanupStale(this);
         checkUpdateIfStale();
+    }
+
+    /** http/https/mailto 走系统外部应用；应用内 file:// 页面保持默认行为。 */
+    private boolean openExternal(Uri uri) {
+        if (uri == null) return false;
+        String scheme = uri.getScheme();
+        if ("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme) || "mailto".equalsIgnoreCase(scheme)) {
+            try {
+                startActivity(new Intent(Intent.ACTION_VIEW, uri));
+            } catch (Exception ignored) {
+            }
+            return true;
+        }
+        return false;
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (requestCode == REQUEST_FILE_CHOOSER) {
+            Uri[] results = null;
+            if (resultCode == Activity.RESULT_OK && data != null) {
+                ClipData clip = data.getClipData();
+                if (clip != null && clip.getItemCount() > 0) {
+                    int count = Math.min(clip.getItemCount(), 12);
+                    results = new Uri[count];
+                    for (int i = 0; i < count; i++) results[i] = clip.getItemAt(i).getUri();
+                } else if (data.getData() != null) {
+                    results = new Uri[] { data.getData() };
+                }
+            }
+            if (filePathCallback != null) {
+                filePathCallback.onReceiveValue(results);
+                filePathCallback = null;
+            }
+            return;
+        }
+        super.onActivityResult(requestCode, resultCode, data);
     }
 
     @Override

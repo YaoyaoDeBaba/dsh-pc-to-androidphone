@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>大肥鱼远控</title>
+<link rel="stylesheet" href="katex/katex.min.css">
 <style>
   :root{--bg:#12121c;--card:#1c1c2b;--fg:#e8e8f0;--dim:#8a8aa0;--acc:#5b8cff;--ok:#3ecf8e;--warn:#e0a83a;--err:#ff5c7a;--line:#2a2a40}
   *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
@@ -146,6 +147,86 @@
   #fishBubble.left{right:auto;left:0}
   @keyframes fishBob{0%,100%{transform:translateY(0) rotate(-3deg)}50%{transform:translateY(-7px) rotate(3deg)}}
   @keyframes fishBlink{0%,93%,100%{transform:scaleY(1)}96%{transform:scaleY(.12)}}
+
+  /* ── Markdown 富文本（对齐桌面端常用排版；只作用于 assistant/system 气泡） ── */
+  .msg.md{white-space:normal;overflow-wrap:anywhere}
+  .msg.md > :first-child{margin-top:0}
+  .msg.md > :last-child{margin-bottom:0}
+  .msg.md p{margin:7px 0}
+  .msg.md h1,.msg.md h2,.msg.md h3,.msg.md h4,.msg.md h5,.msg.md h6{margin:12px 0 6px;line-height:1.3;font-weight:600}
+  .msg.md h1{font-size:19px}.msg.md h2{font-size:17px}.msg.md h3{font-size:15.5px}
+  .msg.md h4,.msg.md h5,.msg.md h6{font-size:14.5px}
+  .msg.md strong{font-weight:600}
+  .msg.md del{opacity:.75}
+  .msg.md a{color:#8ab4ff;text-decoration:underline;text-underline-offset:2px}
+  .msg.md ul,.msg.md ol{margin:7px 0;padding-left:22px}
+  .msg.md li{margin:3px 0}
+  .msg.md li>p{margin:3px 0}
+  .msg.md blockquote{margin:7px 0;padding:2px 10px;border-left:3px solid #4a5a8a;color:#b8c3dd;background:rgba(255,255,255,.025);border-radius:0 6px 6px 0}
+  .msg.md hr{border:0;border-top:1px solid #34344e;margin:10px 0}
+  .msg.md code{font-family:ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace;background:#11111d;padding:1px 4px;border-radius:4px;font-size:12.5px}
+  .msg.md .md-code-wrap{margin:8px 0;border:1px solid #2c2c42;border-radius:8px;overflow:hidden;background:#0e0e16}
+  .msg.md .md-code-head{display:flex;justify-content:space-between;align-items:center;padding:4px 8px;background:#181826;font-size:10.5px;color:#8a8aa0}
+  .msg.md .md-copy{background:transparent;color:#9fb0d0;padding:2px 6px;font-size:10.5px;font-weight:400;border-radius:5px}
+  .msg.md pre.md-code{margin:0;padding:9px 10px;overflow-x:auto;font-size:12.5px;line-height:1.45;white-space:pre;-webkit-overflow-scrolling:touch}
+  .msg.md pre.md-code code{background:transparent;padding:0;font-size:inherit;white-space:pre}
+  .msg.md .md-table-wrap{overflow-x:auto;margin:8px 0;-webkit-overflow-scrolling:touch}
+  .msg.md table{border-collapse:collapse;min-width:100%;font-size:12.5px}
+  .msg.md th,.msg.md td{border:1px solid #34344e;padding:5px 8px;text-align:left;vertical-align:top}
+  .msg.md th{background:#26263a}
+  .msg.md .contains-task-list{list-style:none;padding-left:4px}
+  .msg.md .task-list-item input{margin-right:6px;vertical-align:middle}
+  .msg.md img{max-width:100%;height:auto;border-radius:8px}
+  .msg.md .katex-display{overflow-x:auto;overflow-y:hidden;margin:8px 0;padding:2px 0}
+  .msg.md .katex{font-size:1.05em}
+  /* highlight.js 常用 token（深色主题） */
+  .hljs{color:#d7dce8;background:transparent}
+  .hljs-comment,.hljs-quote{color:#6f7f9e;font-style:italic}
+  .hljs-keyword,.hljs-selector-tag,.hljs-literal,.hljs-type{color:#c792ea}
+  .hljs-string,.hljs-regexp,.hljs-addition,.hljs-attribute{color:#a5e075}
+  .hljs-number,.hljs-symbol,.hljs-bullet{color:#f78c6c}
+  .hljs-title,.hljs-section,.hljs-name,.hljs-title.function_{color:#82aaff}
+  .hljs-attr,.hljs-variable,.hljs-template-variable,.hljs-property{color:#ffcb6b}
+  .hljs-built_in,.hljs-class .hljs-title{color:#ffcb6b}
+  .hljs-meta,.hljs-doctag{color:#89ddff}
+  .hljs-tag{color:#7f8ea8}
+  .hljs-deletion{color:#ff8097}
+  .msg-fail{color:#ff9aa9;font-size:11.5px;margin-top:4px;line-height:1.4}
+  /* ── 发图：已选图片预览条（footer 上方） ── */
+  #imgPreview{flex:0 0 auto;display:flex;gap:8px;align-items:center;overflow-x:auto;padding:7px 12px;
+    background:#171724;border-top:1px solid var(--line);-webkit-overflow-scrolling:touch}
+  #imgPreview[hidden]{display:none !important}
+  .imgprev-item{position:relative;flex:0 0 auto;width:56px;height:56px;border-radius:8px;overflow:visible}
+  .imgprev-item img{width:56px;height:56px;object-fit:cover;border-radius:8px;border:1px solid #34344e;background:#0e0e16;display:block}
+  .imgprev-x{position:absolute;top:-6px;right:-6px;width:20px;height:20px;border-radius:50%;padding:0;font-size:12px;
+    line-height:18px;text-align:center;background:#3a2330;color:#ffb3c4;border:1px solid #6a3040;font-weight:700}
+  .imgprev-hint{flex:0 0 auto;font-size:10.5px;color:var(--dim);white-space:nowrap}
+  .msg-imgs{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
+  .msg-imgs img{max-width:120px;max-height:120px;border-radius:8px;border:1px solid #3c4d7a;object-fit:cover;display:block}
+  .msg.pending{opacity:.72}
+  .msg.pending::after{content:'…';opacity:.7;margin-left:3px}
+  /* ── 新消息提示（用户上翻阅读时，不强制滚底，只浮一颗提示） ── */
+  #newMsgBtn{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(82px + env(safe-area-inset-bottom));z-index:35;
+    background:#31427a;color:#e8f0ff;border:1px solid #4a62a8;border-radius:999px;padding:6px 13px;font-size:12px;
+    font-weight:500;box-shadow:0 6px 18px rgba(0,0,0,.4)}
+  #newMsgBtn[hidden]{display:none !important}
+  /* ── footer 里的「图 / 短语」小按钮 + 输入态浮位 ── */
+  footer #imgBtn,footer #quickBtn{padding:9px 10px;font-size:12px;flex:0 0 auto}
+  footer #sendBtn,footer #stopBtn,footer #imgBtn,footer #quickBtn{transition:right .16s ease,top .16s ease,left .16s ease}
+  footer.typing #imgBtn{position:absolute;top:10px;left:12px}
+  footer.typing #quickBtn{position:absolute;top:10px;left:60px}
+  /* ── 常用短语面板 ── */
+  #quickWrap{position:fixed;inset:0;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;padding:16px;z-index:50}
+  #quickList{overflow:auto;margin-top:2px;flex:1 1 auto}
+  .qrow{display:flex;gap:6px;margin-bottom:6px;align-items:stretch}
+  .qsend{flex:1 1 auto;min-width:0;text-align:left;background:#23233a;color:var(--fg);padding:10px 12px;font-size:13px;
+    font-weight:400;white-space:normal;line-height:1.45;word-break:break-word}
+  .qsend:active{background:#31427a}
+  .qmini{flex:0 0 auto;background:#2a2a40;color:#cfcfe0;padding:8px 10px;font-size:12px;font-weight:500}
+  .qedit{display:flex;gap:6px;margin-top:8px;align-items:center}
+  .qedit input{font-size:14px;padding:9px 10px}
+  .qedit-btns{display:flex;gap:6px;margin-top:6px;justify-content:flex-end}
+  .qhint{font-size:11px;color:var(--dim);margin:6px 2px 0;line-height:1.4}
 </style>
 </head>
 <body>
@@ -198,8 +279,13 @@
     </section>
   </main>
 
+  <button id="newMsgBtn" hidden type="button">有新消息 ↓</button>
+  <div id="imgPreview" hidden></div>
   <footer id="composer" hidden>
     <textarea id="msgInput" rows="1" placeholder="说点什么…（回车换行 · Ctrl+回车发送）"></textarea>
+    <input id="imgFile" type="file" accept="image/*" multiple hidden>
+    <button id="imgBtn" class="ghost" type="button" title="发图">图</button>
+    <button id="quickBtn" class="ghost" type="button" title="常用短语">短语</button>
     <button id="sendBtn">发</button>
     <button id="stopBtn" class="ghost" title="中断本轮">停</button>
   </footer>
@@ -266,6 +352,19 @@
         <button id="cfOk" disabled>要等 5 秒</button>
         <button id="cfCancel" class="ghost">取消</button>
       </div>
+    </div>
+  </div>
+
+  <div id="quickWrap" hidden>
+    <div class="sheet">
+      <div class="dlgT">常用短语<span class="sp"></span><button id="quickClose" class="ghost">关闭</button></div>
+      <div id="quickList"></div>
+      <div id="quickEditor" hidden>
+        <div class="qedit"><input id="quickInput" maxlength="500" placeholder="输入一条常用短语…"><button id="quickSave">保存</button></div>
+        <div class="qedit-btns"><button id="quickCancel" class="ghost">取消</button></div>
+      </div>
+      <button id="quickAdd" class="ghost" type="button" style="margin-top:8px">＋ 新增短语</button>
+      <p class="qhint">点短语直接发送；输入框里有草稿时会追加到草稿，不直接发。</p>
     </div>
   </div>
 
