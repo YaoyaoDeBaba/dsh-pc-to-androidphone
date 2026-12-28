@@ -908,6 +908,39 @@
     D.applyEvent({ t: 'ev.host_info', host: {}, limits: { maxImageAttachments: 0, maxFileAttachments: 0, maxTextChars: 20000 } })
     D.syncImageBtn()
     check('主机上限 0 时发图按钮禁用', D.el.imgBtn.disabled === true)
+
+    // 24f. 取图：超时用同一 cmdId 重试一次；未连接时快速失败，不再干等 20 秒
+    const retryPath = 'E:\\tmp\\retry-img.png'
+    delete D.S.imgCache[retryPath]
+    delete D.S.imgBusy[retryPath]
+    const retryBtn = document.createElement('button')
+    retryBtn.textContent = '点我看图'
+    const retryCalls = []
+    await D.loadImage(retryPath, retryBtn, async (payload) => {
+      retryCalls.push(payload)
+      if (retryCalls.length === 1) return { ok: false, message: '主机没回应（超时）' }
+      return { ok: true, data: { kind: 'image', name: 'retry-img.png', mime: 'image/png', size: 3, offset: 0, data: 'AQID' } }
+    })
+    check('取图超时后用同一个 cmdId 重试一次并成功', retryCalls.length === 2 && retryCalls[0].cmdId === retryCalls[1].cmdId && !!D.S.imgCache[retryPath], JSON.stringify(retryCalls.map((c) => c.cmdId)))
+
+    const offPath = 'E:\\tmp\\offline-img.png'
+    delete D.S.imgBusy[offPath]
+    const offBtn = document.createElement('button')
+    offBtn.textContent = '点我看图'
+    const prevWs = D.S.ws
+    const prevKey = D.S.kC2H
+    const prevConv = D.S.convId
+    D.S.ws = null
+    D.S.kC2H = null
+    D.S.convId = ''
+    const tOff = Date.now()
+    await D.loadImage(offPath, offBtn)
+    const offMs = Date.now() - tOff
+    D.S.ws = prevWs
+    D.S.kC2H = prevKey
+    D.S.convId = prevConv
+    check('未连接时取图快速提示稍后再试（不等到 20 秒超时）', offMs < 800 && offBtn.textContent.includes('还没连上电脑'), 'ms=' + offMs + ' text=' + offBtn.textContent)
+
     check('整个发图用例期间没有页面脚本错误', errs.length === 0, errs.join(' | '))
   } catch (e) {
     check('新功能用例执行不抛错', false, String(e && (e.stack || e.message || e)))

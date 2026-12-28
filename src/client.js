@@ -846,19 +846,25 @@ function nextCmdIdFor(name) {
 }
 
 function sendRaw(obj) {
-  if (!S.ws || S.ws.readyState !== 1) { log('连接不在了，发不出去'); return }
-  S.ws.send(JSON.stringify(obj))
+  if (!S.ws || S.ws.readyState !== 1) { log('连接不在了，发不出去'); return false }
+  try {
+    S.ws.send(JSON.stringify(obj))
+    return true
+  } catch (e) {
+    log('发送失败：' + (e && e.message ? e.message : String(e)))
+    return false
+  }
 }
 
 function sendSealed(payload) {
-  if (!S.kC2H) { log('还没配对'); return }
+  if (!S.kC2H || !S.convId) { log('还没配对'); return false }
   const nonce = counterNonce(S.noncePre, S.outSeq)
   const seq = S.outSeq
   S.outSeq += 1
   // 序号必须跨重连继续递增：同一个 PSK 下重复 nonce 会毁掉加密
   try { localStorage.setItem('drc.seq', String(S.outSeq)) } catch (_) {}
   const rec = seal(S.kC2H, payload, nonce)
-  sendRaw({ t: 'enc', sessionId: S.convId, seq, ciphertext: rec.ciphertext })
+  return sendRaw({ t: 'enc', sessionId: S.convId, seq, ciphertext: rec.ciphertext })
 }
 
 /* ================= 请求/回执（req → ev.result 一对一） ================= */
@@ -876,6 +882,13 @@ const IMG_MAX_CHUNKS = 240
 function requestAck(payload, timeoutMs) {
   return new Promise((resolve) => {
     const id = payload.cmdId
+    // 还没连上时别白等 20 秒：命令根本发不出去（旧实现 sendSealed 静默丢掉，
+    // 用户看到的就是「主机没回应（超时）」——实际主机连命令都没收到）。
+    if (!S.ws || S.ws.readyState !== 1 || !S.kC2H || !S.convId) {
+      log('[请求] 连接还没就绪，未发送 ' + String(payload.t || ''))
+      resolve({ ok: false, message: '还没连上电脑，请稍后再试' })
+      return
+    }
     const timer = setTimeout(() => {
       delete S.ackWaiters[id]
       delete S.cmdNames[id]   // 超时了就把标记一起清掉：迟到的那条回执不该再按"功能名"给提示
@@ -886,7 +899,12 @@ function requestAck(payload, timeoutMs) {
       delete S.ackWaiters[id]
       resolve(res)
     }
-    sendSealed(payload)
+    if (sendSealed(payload) === false) {
+      clearTimeout(timer)
+      delete S.ackWaiters[id]
+      delete S.cmdNames[id]
+      resolve({ ok: false, message: '还没连上电脑，请稍后再试' })
+    }
   })
 }
 
@@ -910,12 +928,20 @@ async function loadImage(path, btn, requester) {
     for (let i = 0; i < IMG_MAX_CHUNKS; i++) {
       if (btn) btn.textContent = '取图中… ' + (total ? Math.min(99, Math.round((offset / total) * 100)) + '%' : '')
       const ask = requester || requestAck
-      const res = await ask({
+      const payload = {
         t: 'cmd.file_image',
         cmdId: nextCmdId(),
         path,
         ...(offset ? { offset } : {}),
-      })
+      }
+      let res = await ask(payload)
+      // 同一块超时就用「同一个 cmdId」重试一次：主机侧按 cmdId 幂等去重，
+      // 第一次其实执行了但回执在路上丢了 -> 重发会直接回放同一份回执；
+      // 第一次压根没送到 -> 第二次正常执行（取图只读，重试安全）。
+      if (!res.ok && res.message === '主机没回应（超时）') {
+        log('[看图] 第 ' + (i + 1) + ' 块超时，重试一次')
+        res = requester ? await requester(payload) : await requestAck(payload, 12000)
+      }
       if (!res.ok) throw new Error(res.message || '取图失败')
       const d = res.data && typeof res.data === 'object' ? res.data : {}
       if (d.kind !== 'image') throw new Error('主机回的不是图片块（主机插件版本太旧？）')
