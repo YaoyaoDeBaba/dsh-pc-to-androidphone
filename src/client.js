@@ -160,6 +160,7 @@ const S = {
   ackWaiters: {},      // cmdId → 回执回调（req/ev.result 一对一：看图、刷新列表）
   imgBusy: {},         // 图片路径 → 正在取（防连点）
   imgCache: {},        // 图片路径 → { url, name, bytes }（同一路径不重复取）
+  imgProgress: {},     // 图片路径 → 取图进度/错误文字（消息重画时保留，不退回"点我看图"）
   modelErr: '',        // 取模型清单失败的原因
   newBusy: false,      // 正在新建会话（防连点）
   newBusyTimer: null,
@@ -715,7 +716,8 @@ function appendImageBits(d, m) {
       if (S.imgCache[p]) continue          // 已经取到了，直接贴图，不再给按钮
       const b = document.createElement('button')
       b.className = 'imgchip'
-      b.textContent = '🖼 ' + baseNameOf(p) + ' · 点我看图'
+      b.textContent = S.imgProgress[p] || ('🖼 ' + baseNameOf(p) + ' · 点我看图')
+      if (S.imgBusy[p]) b.disabled = true
       b.onclick = () => loadImage(p, b)
       wrap.appendChild(b)
     }
@@ -875,7 +877,9 @@ function sendSealed(payload) {
  * 链路半死时点了永远没反应 —— 见 refreshSessions 里的根因注释）。
  * 时序：sendSealed 发出去，回执在 applyEvent 的 ev.result 里按 cmdId 结算。
  */
-const IMG_CMD_TIMEOUT_MS = 20000
+// 取图是只读命令，慢网络下每块可能要几十秒；超时不等于失败，由 loadImage 自动重试同一块。
+const IMG_CMD_TIMEOUT_MS = 120000
+const IMG_RETRY_DELAY_MS = 1500
 // 240 × 256KB ≈ 60MB，主机侧上限 20MB，留足余量（主要防主机回next 写错时死循环）
 const IMG_MAX_CHUNKS = 240
 
@@ -913,12 +917,26 @@ function baseNameOf(p) {
   return parts[parts.length - 1] || '图片'
 }
 
+function imageProgressText(name, percent, note) {
+  const pct = percent ? ' ' + Math.min(99, Math.round(percent)) + '%' : ''
+  return '🖼 ' + name + ' · 取图中…' + pct + (note ? '（' + note + '）' : '')
+}
+
+function setImageProgress(path, btn, text) {
+  S.imgProgress[path] = text
+  if (btn) btn.textContent = text
+}
+
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
 // requester 是注入点（自测用）：不传就走真的 requestAck
 async function loadImage(path, btn, requester) {
   if (S.imgBusy[path]) return
   if (S.imgCache[path]) return   // 已经取过（renderMessages 会直接贴出来）
   S.imgBusy[path] = true
-  const oldText = btn ? btn.textContent : ''
+  if (btn) btn.disabled = true
   const parts = []
   let offset = 0
   let mime = 'image/png'
@@ -926,23 +944,33 @@ async function loadImage(path, btn, requester) {
   let name = baseNameOf(path)
   try {
     for (let i = 0; i < IMG_MAX_CHUNKS; i++) {
-      if (btn) btn.textContent = '取图中… ' + (total ? Math.min(99, Math.round((offset / total) * 100)) + '%' : '')
-      const ask = requester || requestAck
       const payload = {
         t: 'cmd.file_image',
         cmdId: nextCmdId(),
         path,
         ...(offset ? { offset } : {}),
       }
-      let res = await ask(payload)
-      // 同一块超时就用「同一个 cmdId」重试一次：主机侧按 cmdId 幂等去重，
-      // 第一次其实执行了但回执在路上丢了 -> 重发会直接回放同一份回执；
-      // 第一次压根没送到 -> 第二次正常执行（取图只读，重试安全）。
-      if (!res.ok && res.message === '主机没回应（超时）') {
-        log('[看图] 第 ' + (i + 1) + ' 块超时，重试一次')
-        res = requester ? await requester(payload) : await requestAck(payload, 12000)
+      // 同一块的超时/断线自动重试，不换 cmdId：主机按 cmdId 幂等去重，
+      // 第一次已执行但回执在路上丢了 -> 重发直接回放同一份回执；
+      // 第一次没送到 -> 重发正常执行（取图只读，重试安全）。
+      let res
+      let attempt = 0
+      for (;;) {
+        const pct = total ? Math.round((offset / total) * 100) : 0
+        setImageProgress(path, btn, imageProgressText(name, pct, attempt ? '网络慢，继续重试中' : ''))
+        attempt += 1
+        res = requester ? await requester(payload) : await requestAck(payload, IMG_CMD_TIMEOUT_MS)
+        if (res && res.ok) break
+        const msg = String((res && res.message) || '')
+        const retryableTimeout = msg === '主机没回应（超时）'
+        // 首块就未连接仍快速提示（保留原行为）；已经取到一部分后断线则等网络回来继续。
+        const retryableOffline = i > 0 && /^还没连上电脑/.test(msg)
+        if (!retryableTimeout && !retryableOffline) throw new Error(msg || '取图失败')
+        if (requester && attempt >= 20) throw new Error(msg || '取图失败')
+        log('[看图] 第 ' + (i + 1) + ' 块' + (retryableTimeout ? '超时' : '断线') + '，自动继续重试（第 ' + attempt + ' 次）')
+        setImageProgress(path, btn, imageProgressText(name, pct, retryableTimeout ? '网络慢，继续等回执' : '等待网络恢复'))
+        if (!requester) await sleepMs(IMG_RETRY_DELAY_MS)
       }
-      if (!res.ok) throw new Error(res.message || '取图失败')
       const d = res.data && typeof res.data === 'object' ? res.data : {}
       if (d.kind !== 'image') throw new Error('主机回的不是图片块（主机插件版本太旧？）')
       if (i === 0) {
@@ -959,6 +987,7 @@ async function loadImage(path, btn, requester) {
     if (!parts.length) throw new Error('这张图是空的')
     const url = URL.createObjectURL(new Blob(parts, { type: mime }))
     S.imgCache[path] = { url, name, bytes: total }
+    delete S.imgProgress[path]
     renderedKeys = ''   // 缓存变了：强制整表重画一次，把按钮换成图片
     renderMessages()
     setStatus('图已取到（' + Math.max(1, Math.round(total / 1024)) + 'KB）', '#3ecf8e')
@@ -966,11 +995,15 @@ async function loadImage(path, btn, requester) {
     const msg = e && e.message ? e.message : String(e)
     log('[看图] ' + msg)
     setStatus(msg.slice(0, 42), '#ff5c7a')
-    // 状态栏那条会被 run_state 立刻覆盖（表现就是「点一下只闪一下」），原因必须留在按钮上
+    // 状态栏那条会被 run_state 立刻覆盖（表现就是「点一下只闪一下」），原因必须留在按钮上；
+    // 同时写进 imgProgress，避免下一次消息重画又把错误提示冲成「点我看图」。
     const hint = /不支持|认不出|升级/.test(msg) ? '主机插件还是旧版，重启 DSH 后再点' : msg
-    if (btn) btn.textContent = '⚠️ ' + hint.slice(0, 26) + '（点我再试）'
+    const text = '⚠️ ' + hint.slice(0, 26) + '（点我再试）'
+    S.imgProgress[path] = text
+    if (btn) btn.textContent = text
   } finally {
     S.imgBusy[path] = false
+    if (btn) btn.disabled = false
   }
 }
 

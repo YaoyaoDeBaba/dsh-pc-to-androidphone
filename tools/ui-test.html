@@ -923,6 +923,32 @@
     })
     check('取图超时后用同一个 cmdId 重试一次并成功', retryCalls.length === 2 && retryCalls[0].cmdId === retryCalls[1].cmdId && !!D.S.imgCache[retryPath], JSON.stringify(retryCalls.map((c) => c.cmdId)))
 
+    // 24g. 慢网络连续超时多次也不放弃；每块用同一个 cmdId 继续重试直到成功
+    const multiPath = 'E:\\tmp\\multi-img.png'
+    delete D.S.imgCache[multiPath]
+    delete D.S.imgBusy[multiPath]
+    delete D.S.imgProgress[multiPath]
+    const multiBtn = document.createElement('button')
+    multiBtn.textContent = '点我看图'
+    const multiCalls = []
+    await D.loadImage(multiPath, multiBtn, async (payload) => {
+      multiCalls.push(payload)
+      if (multiCalls.length < 4) return { ok: false, message: '主机没回应（超时）' }
+      return { ok: true, data: { kind: 'image', name: 'multi-img.png', mime: 'image/png', size: 3, offset: 0, data: 'AQID' } }
+    })
+    check('取图连续多次超时不停止，同 cmdId 重试到成功', multiCalls.length === 4 && multiCalls.every((c) => c.cmdId === multiCalls[0].cmdId) && !!D.S.imgCache[multiPath], JSON.stringify(multiCalls.map((c) => c.cmdId)))
+
+    // 24h. 消息重画时正在取图的按钮保留进度并禁用，不再退回可点的「点我看图」
+    const busyPath = 'E:\\tmp\\busy-img.png'
+    D.S.msgs = [{ id: 'busy-1', kind: 'msg', role: 'assistant', text: busyPath }]
+    D.S.imgBusy[busyPath] = true
+    D.S.imgProgress[busyPath] = '🖼 busy-img.png · 取图中… 40%（网络慢，继续等回执）'
+    D.renderMessages()
+    const busyChip = document.querySelector('.imgchip')
+    check('取图进度写入状态，消息重画不退回点我看图', !!busyChip && busyChip.textContent.includes('取图中… 40%') && busyChip.disabled === true, busyChip ? busyChip.textContent + ' disabled=' + busyChip.disabled : 'none')
+    delete D.S.imgBusy[busyPath]
+    delete D.S.imgProgress[busyPath]
+
     const offPath = 'E:\\tmp\\offline-img.png'
     delete D.S.imgBusy[offPath]
     const offBtn = document.createElement('button')
